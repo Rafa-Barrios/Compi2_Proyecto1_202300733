@@ -6,12 +6,19 @@ use GolampiBaseVisitor;
 
 require_once "Environment.php";
 require_once "FlowTypes.php";
+require_once "Invocable.php";
+require_once "UserFunction.php";
+require_once "Pointer.php";
+require_once __DIR__ . "/../Tablas/ErrorTable.php";
+require_once __DIR__ . "/../Tablas/SymbolTable.php";
 
 class Interpreter extends GolampiBaseVisitor
 {
     public $output = "";
 
     private $environment;
+
+    private $currentScope = "global";
 
     public function __construct()
     {
@@ -29,6 +36,17 @@ class Interpreter extends GolampiBaseVisitor
             $this->visit($decl);
         }
 
+        // ejecutar main si existe
+        $mainEnv = $this->environment->getEnvironmentOf("main");
+        if ($mainEnv === null) {
+            \ErrorTable::add("Semantico", "El programa debe contener exactamente una funcion main.", 0, 0);
+        } else {
+            $main = $this->environment->get("main");
+            if ($main instanceof Invocable) {
+                $main->invoke($this, []);
+            }
+        }
+
         return $this->output;
     }
 
@@ -39,6 +57,10 @@ class Interpreter extends GolampiBaseVisitor
     */
     public function visitDeclaration($ctx)
     {
+        if ($ctx->functionDecl()) {
+            return $this->visit($ctx->functionDecl());
+        }
+
         if ($ctx->varDecl()) {
             return $this->visit($ctx->varDecl());
         }
@@ -59,7 +81,7 @@ class Interpreter extends GolampiBaseVisitor
     VARIABLE DECLARATION
     ========================
     */
-    public function visitVarDecl($ctx)
+   public function visitVarDecl($ctx)
     {
         $ids = $ctx->idList()->ID();
         $values = [];
@@ -68,32 +90,58 @@ class Interpreter extends GolampiBaseVisitor
             $values = $this->visit($ctx->exprList());
         }
 
+        if ($ctx->arrayLiteral() !== null) {
+            $values = [$this->visit($ctx->arrayLiteral())];
+        }
+
         foreach ($ids as $i => $id) {
 
             $name = $id->getText();
             $value = null;
 
-            // revisar si el tipo es arreglo
+            // =========================
+            // SI ES ARREGLO
+            // =========================
             if ($ctx->type()->arrayType() !== null) {
 
-                $size = $this->visit($ctx->type()->arrayType()->expression());
+                // obtener todas las dimensiones
+                $sizes = $this->getArraySizes($ctx->type()->arrayType());
 
-                if (!is_int($size) || $size < 0) {
-                    throw new \Exception("El tamaño del arreglo debe ser un entero positivo.");
+                if (isset($values[$i]) && is_array($values[$i])) {
+
+                    // arreglo inicializado manualmente
+                    $value = $values[$i];
+
+                } else {
+
+                    // crear arreglo multidimensional vacío
+                    $value = $this->createMultiArray($sizes);
                 }
-
-                // valor por defecto (int = 0)
-                $value = array_fill(0, $size, 0);
 
             } else {
 
+                // =========================
+                // VARIABLE NORMAL
+                // =========================
+
                 if (isset($values[$i])) {
                     $value = $values[$i];
+                } else {
+                    $value = $this->defaultValue($ctx->type());
                 }
-
             }
 
-            $this->environment->define($name, $value);
+            $line   = $id->getSymbol()->getLine();
+            $column = $id->getSymbol()->getCharPositionInLine();
+            $this->environment->define($name, $value, $line, $column);
+            \SymbolTable::add(
+                $name,
+                $this->resolveType($value),
+                $this->currentScope,
+                $this->formatValue($value),
+                $line,
+                $column
+            );
         }
 
         return null;
@@ -109,6 +157,10 @@ class Interpreter extends GolampiBaseVisitor
         $ids = $ctx->idList()->ID();
         $values = $this->visit($ctx->exprList());
 
+        if (count($ids) !== count($values) && count($values) === 1 && is_array($values[0])) {
+            $values = $values[0];
+        }
+
         $hasNew = false;
 
         foreach ($ids as $i => $id) {
@@ -116,23 +168,35 @@ class Interpreter extends GolampiBaseVisitor
             $name = $id->getText();
             $value = $values[$i] ?? null;
 
-            try {
-                // intenta obtener variable
-                $this->environment->get($name);
+            $env = $this->environment->getEnvironmentOf($name);
 
-                // ya existe → asignar
-                $this->environment->assign($name, $value);
-
-            } catch (\Exception $e) {
-
-                // no existe → crear
-                $this->environment->define($name, $value);
+            if ($env !== null) {
+                $env->assign($name, $value);
+            } else {
+                $line   = $id->getSymbol()->getLine();
+                $column = $id->getSymbol()->getCharPositionInLine();
+                $this->environment->define($name, $value, $line, $column);
+                \SymbolTable::add(
+                    $name,
+                    $this->resolveType($value),
+                    $this->currentScope,
+                    $this->formatValue($value),
+                    $line,
+                    $column
+                );
                 $hasNew = true;
             }
         }
 
         if (!$hasNew) {
-            throw new \Exception("Short declaration requiere al menos una variable nueva.");
+
+            \ErrorTable::add(
+                "Semantico",
+                "Short declaration requiere al menos una variable nueva.",
+                $ctx->getStart()->getLine(),
+                $ctx->getStart()->getCharPositionInLine()
+            );
+
         }
 
         return null;
@@ -149,9 +213,52 @@ class Interpreter extends GolampiBaseVisitor
 
         $value = $this->visit($ctx->expression());
 
-        $this->environment->defineConst($name, $value);
+        $line   = $ctx->getStart()->getLine();
+        $column = $ctx->getStart()->getCharPositionInLine();
+        $this->environment->defineConst($name, $value, $line, $column);
+        \SymbolTable::add(
+            $name,
+            $this->resolveType($value),
+            $this->currentScope,
+            $this->formatValue($value),
+            $line,
+            $column
+        );
 
         return $value;
+    }
+
+    /*
+    ========================
+    FUNCTION DECLARATION
+    ========================
+    */
+    public function visitFunctionDecl($ctx)
+    {
+        $name = $ctx->ID()->getText();
+        $line = $ctx->getStart()->getLine();
+        $col  = $ctx->getStart()->getCharPositionInLine();
+
+        // main no puede recibir parámetros
+        if ($name === "main" && $ctx->parameters() !== null) {
+            \ErrorTable::add("Semantico", "La funcion main no puede recibir parametros.", $line, $col);
+        }
+
+        // main no puede retornar valores
+        if ($name === "main" && $ctx->returnType() !== null) {
+            \ErrorTable::add("Semantico", "La funcion main no puede retornar valores.", $line, $col);
+        }
+
+        $function = new UserFunction($ctx, $this->environment);
+        $this->environment->define($name, $function, $line, $col);
+        \SymbolTable::add($name, "funcion", $this->currentScope, "—", $line, $col);
+
+        $previousScope      = $this->currentScope;
+        $this->currentScope = $name;
+        // el cuerpo de la función se ejecutará cuando sea invocada
+        $this->currentScope = $previousScope;
+
+        return null;
     }
 
     /*
@@ -161,83 +268,175 @@ class Interpreter extends GolampiBaseVisitor
     */
     public function visitAssignment($ctx)
     {
-        $leftText = $ctx->expression(0)->getText();
+        $leftExpr = $ctx->expression(0);
+        $leftText = $leftExpr->getText();
 
-        // -------------------------
-        // ASIGNACION A ARRAY
-        // -------------------------
-        if (preg_match('/^([a-zA-Z_][a-zA-Z0-9_]*)\[(.+)\]$/', $leftText, $matches)) {
+        $operator = $ctx->assignOp()->getText();
+        $right = $this->visit($ctx->expression(1));
 
-            $name = $matches[1];
+        /*
+        =========================
+        ASIGNACION A PUNTERO
+        =========================
+        */
 
-            $index = intval($matches[2]);
+        if (preg_match('/^\*([a-zA-Z_][a-zA-Z0-9_]*)$/', $leftText, $ptrMatch)) {
+            $ptrName = $ptrMatch[1];
+            $pointer = $this->environment->getRaw($ptrName);
 
-            $array = $this->environment->get($name);
-
-            if (!is_array($array)) {
-                throw new \Exception("La variable '$name' no es un arreglo.");
+            if (!($pointer instanceof \Visitor\Pointer)) {
+                \ErrorTable::add(
+                    "Semantico",
+                    "Asignacion a puntero invalida.",
+                    $ctx->getStart()->getLine(),
+                    $ctx->getStart()->getCharPositionInLine()
+                );
+                return null;
             }
 
-            if (!is_int($index)) {
-                throw new \Exception("El índice debe ser entero.");
-            }
-
-            if (!array_key_exists($index, $array)) {
-                throw new \Exception("Índice fuera de rango.");
-            }
-
-            $right = $this->visit($ctx->expression(1));
-            $operator = $ctx->assignOp()->getText();
-
-            $left = $array[$index];
-
+            $left = $pointer->get();
             $result = null;
 
             switch ($operator) {
-
-                case '=':
-                    $result = $right;
-                    break;
-
-                case '+=':
-                    $result = $this->add($left, $right);
-                    break;
-
-                case '-=':
-                    $result = $this->sub($left, $right);
-                    break;
-
-                case '*=':
-                    $result = $this->mul($left, $right);
-                    break;
-
-                case '/=':
-                    $result = $this->div($left, $right);
-                    break;
+                case '=':  $result = $right; break;
+                case '+=': $result = $this->add($left, $right); break;
+                case '-=': $result = $this->sub($left, $right); break;
+                case '*=': $result = $this->mul($left, $right); break;
+                case '/=': $result = $this->div($left, $right); break;
             }
 
-            $array[$index] = $result;
-
-            $this->environment->assign($name, $array);
-
+            $pointer->set($result);
             return $result;
         }
 
-        // -------------------------
-        // LOGICA ORIGINAL (VARIABLE NORMAL)
-        // -------------------------
+        /*
+        =========================
+        ASIGNACION A ARRAY
+        =========================
+        */
+
+        if (preg_match('/^([a-zA-Z_][a-zA-Z0-9_]*)/', $leftText, $nameMatch)) {
+
+            $name = $nameMatch[1];
+
+            preg_match_all('/\[([^\]]+)\]/', $leftText, $indexMatches);
+
+            if (!empty($indexMatches[1])) {
+                $indices = [];
+                foreach ($indexMatches[1] as $idxExpr) {
+                    if (is_numeric($idxExpr)) {
+                        $indices[] = intval($idxExpr);
+                    } else {
+                        $idxVal = $this->environment->get(trim($idxExpr));
+                        $indices[] = intval($idxVal);
+                    }
+                }
+
+                $array = $this->environment->get($name);
+
+                if (!is_array($array)) {
+
+                    \ErrorTable::add(
+                        "Semantico",
+                        "La variable '$name' no es un arreglo.",
+                        $ctx->getStart()->getLine(),
+                        $ctx->getStart()->getCharPositionInLine()
+                    );
+
+                    return null;
+                }
+
+                $temp = &$array;
+
+                foreach ($indices as $i => $index) {
+
+                    if (!is_array($temp)) {
+
+                        \ErrorTable::add(
+                            "Semantico",
+                            "Acceso invalido a dimension del arreglo.",
+                            $ctx->getStart()->getLine(),
+                            $ctx->getStart()->getCharPositionInLine()
+                        );
+
+                        return null;
+                    }
+
+                    if (!array_key_exists($index, $temp)) {
+
+                        \ErrorTable::add(
+                            "Semantico",
+                            "Indice fuera de rango en arreglo.",
+                            $ctx->getStart()->getLine(),
+                            $ctx->getStart()->getCharPositionInLine()
+                        );
+
+                        return null;
+                    }
+
+                    if ($i === count($indices) - 1) {
+
+                        $left = $temp[$index];
+                        $result = null;
+
+                        switch ($operator) {
+
+                            case '=':
+                                $result = $right;
+                                break;
+
+                            case '+=':
+                                $result = $this->add($left, $right);
+                                break;
+
+                            case '-=':
+                                $result = $this->sub($left, $right);
+                                break;
+
+                            case '*=':
+                                $result = $this->mul($left, $right);
+                                break;
+
+                            case '/=':
+                                $result = $this->div($left, $right);
+                                break;
+                        }
+
+                        $temp[$index] = $result;
+
+                    } else {
+
+                        $temp = &$temp[$index];
+                    }
+                }
+
+                $this->environment->assign($name, $array);
+
+                return $result;
+            }
+        }
+
+        /*
+        =========================
+        VARIABLE NORMAL
+        =========================
+        */
 
         if (!preg_match('/^[a-zA-Z_][a-zA-Z0-9_]*$/', $leftText)) {
-            throw new \Exception("Asignación inválida: $leftText");
+
+            \ErrorTable::add(
+                "Semantico",
+                "Asignacion invalida: $leftText",
+                $ctx->getStart()->getLine(),
+                $ctx->getStart()->getCharPositionInLine()
+            );
+
+            return null;
         }
 
         $name = $leftText;
 
-        $right = $this->visit($ctx->expression(1));
-        $operator = $ctx->assignOp()->getText();
-
         $left = $this->environment->get($name);
-
         $result = null;
 
         switch ($operator) {
@@ -279,8 +478,24 @@ class Interpreter extends GolampiBaseVisitor
 
         $this->environment = $previous->createChild();
 
-        foreach ($ctx->statement() as $stmt) {
-            $this->visit($stmt);
+        try {
+
+            foreach ($ctx->statement() as $stmt) {
+                $this->visit($stmt);
+            }
+
+        }
+        catch (BreakSignal $e) {
+            $this->environment = $previous;
+            throw $e;
+        }
+        catch (ContinueSignal $e) {
+            $this->environment = $previous;
+            throw $e;
+        }
+        catch (ReturnSignal $e) {
+            $this->environment = $previous;
+            throw $e;
         }
 
         $this->environment = $previous;
@@ -300,7 +515,15 @@ class Interpreter extends GolampiBaseVisitor
 
         // la condición debe ser booleana
         if (!is_bool($condition)) {
-            throw new \Exception("La condición del if debe ser booleana.");
+
+            \ErrorTable::add(
+                "Semantico",
+                "La condicion del if debe ser booleana.",
+                $ctx->getStart()->getLine(),
+                $ctx->getStart()->getCharPositionInLine()
+            );
+
+            return null;
         }
 
         // IF verdadero
@@ -337,7 +560,11 @@ class Interpreter extends GolampiBaseVisitor
         // recorrer cases
         foreach ($ctx->caseClause() as $case) {
 
-            $values = $this->visit($case->exprList());
+            $caseExprList = $case->caseExprList();
+            $values = [];
+            foreach ($caseExprList->expression() as $expr) {
+                $values[] = $this->visit($expr);
+            }
 
             foreach ($values as $value) {
 
@@ -402,7 +629,14 @@ class Interpreter extends GolampiBaseVisitor
                     $cond = $this->visit($clause->expression(0));
 
                     if (!is_bool($cond)) {
-                        throw new \Exception("La condición del for debe ser booleana.");
+                        \ErrorTable::add(
+                            "Semantico",
+                            "La condicion del for debe ser booleana.",
+                            $ctx->getStart()->getLine(),
+                            $ctx->getStart()->getCharPositionInLine()
+                        );
+
+                        break;
                     }
 
                     if (!$cond) {
@@ -500,13 +734,23 @@ class Interpreter extends GolampiBaseVisitor
     */
     public function visitReturnStmt($ctx)
     {
-        $value = null;
+        $values = [];
 
         if ($ctx->exprList()) {
-            $value = $this->visit($ctx->exprList());
+
+            foreach ($ctx->exprList()->expression() as $expr) {
+                $values[] = $this->visit($expr);
+            }
+
         }
 
-        throw new ReturnSignal($value);
+        // si solo hay un valor, regresar valor simple
+        if (count($values) === 1) {
+            throw new ReturnSignal($values[0]);
+        }
+
+        // si hay múltiples valores
+        throw new ReturnSignal($values);
     }
 
     /*
@@ -516,23 +760,28 @@ class Interpreter extends GolampiBaseVisitor
     */
     public function visitPrimary($ctx)
     {
-        // literal
         if ($ctx->literal() !== null) {
             return $this->visit($ctx->literal());
         }
 
-        // builtin
         if ($ctx->builtinCall() !== null) {
             return $this->visit($ctx->builtinCall());
         }
 
-        // variable
-        if ($ctx->ID() !== null) {
-            $name = $ctx->ID()->getText();
-            return $this->environment->get($name);
+        //  FALTA ESTE
+        if ($ctx->arrayLiteral() !== null) {
+            return $this->visit($ctx->arrayLiteral());
         }
 
-        // (expression)
+        if ($ctx->ID() !== null) {
+            $name = $ctx->ID()->getText();
+            return $this->environment->get(
+                $name,
+                $ctx->ID()->getSymbol()->getLine(),
+                $ctx->ID()->getSymbol()->getCharPositionInLine()
+            );
+        }
+
         if ($ctx->expression() !== null) {
             return $this->visit($ctx->expression());
         }
@@ -555,50 +804,139 @@ class Interpreter extends GolampiBaseVisitor
             $varName = $ctx->primary()->ID()->getText();
         }
 
-        // manejar índices
-        foreach ($ctx->index() as $indexCtx) {
+        /*
+        ========================
+        POSTFIX OPERATIONS
+        ========================
+        */
 
-            $index = $this->visit($indexCtx->expression());
+        for ($i = 1; $i < $ctx->getChildCount(); $i++) {
 
-            if (!is_int($index)) {
-                throw new \Exception("El índice del arreglo debe ser entero.");
-            }
+            $child = $ctx->getChild($i);
 
-            if (!is_array($value)) {
-                throw new \Exception("Intento de indexar una variable que no es arreglo.");
-            }
+            /*
+            ========================
+            FUNCTION CALL
+            ========================
+            */
 
-            if (!array_key_exists($index, $value)) {
-                throw new \Exception("Índice fuera de rango.");
-            }
+            if ($child instanceof \Context\CallContext) {
 
-            $value = $value[$index];
-        }
-
-        // manejar ++ --
-        foreach ($ctx->children as $child) {
-
-            $text = $child->getText();
-
-            if ($text === "++") {
-
-                if (is_numeric($value)) {
-                    $value++;
-
-                    if ($varName !== null) {
-                        $this->environment->assign($varName, $value);
-                    }
+                // main no puede ser llamada explícitamente
+                if ($varName === "main") {
+                    \ErrorTable::add(
+                        "Semantico",
+                        "La funcion main no puede ser invocada explicitamente.",
+                        $ctx->getStart()->getLine(),
+                        $ctx->getStart()->getCharPositionInLine()
+                    );
+                    return null;
                 }
+
+                if (!($value instanceof Invocable)) {
+                    \ErrorTable::add(
+                        "Semantico",
+                        "Intento de llamar algo que no es funcion.",
+                        $ctx->getStart()->getLine(),
+                        $ctx->getStart()->getCharPositionInLine()
+                    );
+                    return null;
+                }
+
+                $args = [];
+
+                if ($child->exprList() !== null) {
+
+                    foreach ($child->exprList()->expression() as $expr) {
+                        $args[] = $this->visit($expr);
+                    }
+
+                }
+
+                if (count($args) != $value->arity()) {
+
+                    \ErrorTable::add(
+                        "Semantico",
+                        "Numero incorrecto de argumentos.",
+                        $ctx->getStart()->getLine(),
+                        $ctx->getStart()->getCharPositionInLine()
+                    );
+
+                    return null;
+                }
+
+                $value = $value->invoke($this, $args);
             }
 
-            if ($text === "--") {
+            /*
+            ========================
+            ARRAY INDEX
+            ========================
+            */
 
-                if (is_numeric($value)) {
+            elseif ($child instanceof \Context\IndexContext) {
+
+                $index = $this->visit($child->expression());
+
+                if (!is_int($index)) {
+
+                    \ErrorTable::add(
+                        "Semantico",
+                        "El indice debe ser entero.",
+                        $ctx->getStart()->getLine(),
+                        $ctx->getStart()->getCharPositionInLine()
+                    );
+
+                    return null;
+                }
+
+                if (!is_array($value)) {
+
+                    \ErrorTable::add(
+                        "Semantico",
+                        "Intento de indexar algo que no es arreglo.",
+                        $ctx->getStart()->getLine(),
+                        $ctx->getStart()->getCharPositionInLine()
+                    );
+
+                    return null;
+                }
+
+                if (!array_key_exists($index, $value)) {
+
+                    \ErrorTable::add(
+                        "Semantico",
+                        "Indice fuera de rango.",
+                        $ctx->getStart()->getLine(),
+                        $ctx->getStart()->getCharPositionInLine()
+                    );
+
+                    return null;
+                }
+
+                $value = $value[$index];
+            }
+
+            /*
+            ========================
+            ++ --
+            ========================
+            */
+
+            elseif ($child instanceof \Context\IncrementOpContext) {
+
+                $text = $child->getText();
+
+                if ($text === "++") {
+                    $value++;
+                }
+
+                if ($text === "--") {
                     $value--;
+                }
 
-                    if ($varName !== null) {
-                        $this->environment->assign($varName, $value);
-                    }
+                if ($varName !== null) {
+                    $this->environment->assign($varName, $value);
                 }
             }
         }
@@ -627,7 +965,10 @@ class Interpreter extends GolampiBaseVisitor
 
         // STRING
         if ($text[0] === '"' && $text[strlen($text)-1] === '"') {
-            return substr($text, 1, -1);
+            $str = substr($text, 1, -1);
+            $str = str_replace(['\\n','\\t','\\r','\\\\','\\\"'],
+                            ["\n", "\t", "\r", "\\",  "\""], $str);
+            return $str;
         }
 
         // RUNE
@@ -653,16 +994,40 @@ class Interpreter extends GolampiBaseVisitor
 
         $values = [];
 
-        if ($ctx->exprList() !== null) {
-            $values = $this->visit($ctx->exprList());
+        if ($ctx->arrayElements() !== null) {
+
+            foreach ($ctx->arrayElements()->arrayElement() as $element) {
+
+                // caso {1,2}
+                if ($element->exprList() !== null) {
+
+                    $values[] = $this->visit($element->exprList());
+
+                }
+                // caso expresión normal
+                else {
+
+                    $values[] = $this->visit($element->expression());
+
+                }
+            }
         }
 
-        if (count($values) > $size) {
-            throw new \Exception("Demasiados valores para el arreglo.");
+        // sin inicialización → valores por defecto
+        if (empty($values)) {
+            return array_fill(0, $size, 0);
         }
 
-        while (count($values) < $size) {
-            $values[] = 0;
+        if (count($values) != $size) {
+
+            \ErrorTable::add(
+                "Semantico",
+                "El tamaño del arreglo no coincide con la inicializacion.",
+                $ctx->getStart()->getLine(),
+                $ctx->getStart()->getCharPositionInLine()
+            );
+
+            return null;
         }
 
         return $values;
@@ -693,9 +1058,16 @@ class Interpreter extends GolampiBaseVisitor
             $op = $ctx->getChild(2*$i-1)->getText();
 
             if ($op == "+") {
-                $result = $this->add($result, $right);
+                $result = $this->add($result, $right,
+                    $ctx->getStart()->getLine(),
+                    $ctx->getStart()->getCharPositionInLine()
+                );
+
             } else {
-                $result = $this->sub($result, $right);
+                $result = $this->sub($result, $right,
+                    $ctx->getStart()->getLine(),
+                    $ctx->getStart()->getCharPositionInLine()
+                );
             }
         }
 
@@ -719,15 +1091,15 @@ class Interpreter extends GolampiBaseVisitor
             switch ($op) {
 
                 case "*":
-                    $result = $this->mul($result, $right);
+                    $result = $this->mul($result, $right, $ctx->getStart()->getLine(), $ctx->getStart()->getCharPositionInLine());
                     break;
 
                 case "/":
-                    $result = $this->div($result, $right);
+                    $result = $this->div($result, $right, $ctx->getStart()->getLine(), $ctx->getStart()->getCharPositionInLine());
                     break;
 
                 case "%":
-                    $result = $this->mod($result, $right);
+                    $result = $this->mod($result, $right, $ctx->getStart()->getLine(), $ctx->getStart()->getCharPositionInLine());
                     break;
             }
         }
@@ -746,17 +1118,19 @@ class Interpreter extends GolampiBaseVisitor
         if ($ctx->getChildCount() == 2) {
 
             $op = $ctx->getChild(0)->getText();
-            $value = $this->visit($ctx->unary());
-
-            if ($value === null) return null;
 
             switch ($op) {
 
                 case '!':
+                    $value = $this->visit($ctx->unary());
+
                     if (!is_bool($value)) return null;
+
                     return !$value;
 
                 case '-':
+                    $value = $this->visit($ctx->unary());
+
                     if (is_int($value) || is_float($value)) {
                         return -$value;
                     }
@@ -765,6 +1139,54 @@ class Interpreter extends GolampiBaseVisitor
                         return -ord($value);
                     }
 
+                    return null;
+
+                // =========================
+                // OPERADOR &
+                // =========================
+                case '&':
+
+                    $node = $ctx->unary();
+
+                    $name = $node->getText();
+
+                    if (!preg_match('/^[a-zA-Z_][a-zA-Z0-9_]*$/', $name)) {
+
+                        \ErrorTable::add(
+                            "Semantico",
+                            "El operador & solo puede aplicarse a variables.",
+                            $ctx->getStart()->getLine(),
+                            $ctx->getStart()->getCharPositionInLine()
+                        );
+
+                        return null;
+                    }
+
+                    $env = $this->environment->getEnvironmentOf($name);
+
+                    return new \Visitor\Pointer($env, $name);
+
+                // =========================
+                // OPERADOR *
+                // =========================
+                case '*':
+                    $varName2 = $ctx->unary()->getText();
+                    $value = null;
+                    if (preg_match('/^[a-zA-Z_][a-zA-Z0-9_]*$/', $varName2)) {
+                        $value = $this->environment->getRaw($varName2);
+                    }
+                    if (!($value instanceof \Visitor\Pointer)) {
+                        $value = $this->visit($ctx->unary());
+                    }
+                    if ($value instanceof \Visitor\Pointer) {
+                        return $value->get();
+                    }
+                    \ErrorTable::add(
+                        "Semantico",
+                        "No es un puntero valido.",
+                        $ctx->getStart()->getLine(),
+                        $ctx->getStart()->getCharPositionInLine()
+                    );
                     return null;
             }
         }
@@ -814,19 +1236,23 @@ class Interpreter extends GolampiBaseVisitor
             switch ($op) {
 
                 case ">":
-                    $result = $this->greater($result, $right);
+                    $result = $this->greater($result, $right, 
+                    $ctx->getStart()->getLine(), $ctx->getStart()->getCharPositionInLine());
                     break;
 
                 case ">=":
-                    $result = $this->greaterEqual($result, $right);
+                    $result = $this->greaterEqual($result, $right,
+                    $ctx->getStart()->getLine(), $ctx->getStart()->getCharPositionInLine());
                     break;
 
                 case "<":
-                    $result = $this->less($result, $right);
+                    $result = $this->less($result, $right, 
+                    $ctx->getStart()->getLine(), $ctx->getStart()->getCharPositionInLine());
                     break;
 
                 case "<=":
-                    $result = $this->lessEqual($result, $right);
+                    $result = $this->lessEqual($result, $right, 
+                    $ctx->getStart()->getLine(), $ctx->getStart()->getCharPositionInLine());
                     break;
             }
         }
@@ -935,6 +1361,9 @@ class Interpreter extends GolampiBaseVisitor
     {
         $text = $ctx->getText();
 
+        // ========================
+        // fmt.Println
+        // ========================
         if (str_starts_with($text, "fmt.Println")) {
 
             $values = [];
@@ -946,12 +1375,31 @@ class Interpreter extends GolampiBaseVisitor
             }
 
             foreach ($values as &$v) {
-                if ($v === null) {
-                    $v = "nil";
-                }
 
-                if (is_bool($v)) {
+                if ($v === null) {
+                    $v = "<nil>";
+                }
+                elseif (is_bool($v)) {
                     $v = $v ? "true" : "false";
+                }
+                elseif (is_array($v)) {
+                    $v = json_encode($v);
+                }
+                elseif (is_object($v)) {
+
+                    if ($v instanceof \Visitor\UserFunction) {
+                        $v = "<function>";
+                    } else {
+                        $v = "<object>";
+                    }
+
+                }
+                else {
+                    if ($this->isRune($v)) {
+                        $v = (string)ord($v);
+                    } else {
+                        $v = (string)$v;
+                    }
                 }
             }
 
@@ -960,15 +1408,143 @@ class Interpreter extends GolampiBaseVisitor
             return null;
         }
 
+        // ========================
+        // len()
+        // ========================
         if (str_starts_with($text, "len")) {
 
-            $value = $this->visit($ctx->expression());
+            $exprs = $ctx->expression();
+            $value = $this->visit($exprs[0]);
 
-            return strlen($value);
+            // desreferenciar puntero si aplica
+            if ($value instanceof \Visitor\Pointer) {
+                $value = $value->get();
+            }
+
+            // strings
+            if (is_string($value)) {
+                return strlen($value);
+            }
+
+            // arrays o matrices
+            if (is_array($value)) {
+                return count($value);
+            }
+
+            \ErrorTable::add(
+                "Semantico",
+                "len() solo funciona con strings o arreglos.",
+                $ctx->getStart()->getLine(),
+                $ctx->getStart()->getCharPositionInLine()
+            );
+
+            return null;
         }
 
+        // ========================
+        // now()
+        // ========================
         if (str_starts_with($text, "now")) {
+            date_default_timezone_set("America/Guatemala");
             return date("Y-m-d H:i:s");
+        }
+
+        // ========================
+        // substr()
+        // ========================
+        if (str_starts_with($text, "substr")) {
+
+            $exprs = $ctx->expression();
+
+            if (count($exprs) != 3) {
+                \ErrorTable::add(
+                    "Semantico",
+                    "substr() requiere 3 argumentos.",
+                    $ctx->getStart()->getLine(),
+                    $ctx->getStart()->getCharPositionInLine()
+                );
+
+                return null;
+            }
+
+            $str = $this->visit($exprs[0]);
+            $start = $this->visit($exprs[1]);
+            $length = $this->visit($exprs[2]);
+
+            if (!is_string($str)) {
+                \ErrorTable::add(
+                    "Semantico",
+                    "substr() requiere un string.",
+                    $ctx->getStart()->getLine(),
+                    $ctx->getStart()->getCharPositionInLine()
+                );
+
+                return null;
+            }
+
+            if (!is_int($start) || !is_int($length)) {
+                \ErrorTable::add(
+                    "Semantico",
+                    "substr() requiere indices enteros.",
+                    $ctx->getStart()->getLine(),
+                    $ctx->getStart()->getCharPositionInLine()
+                );
+
+                return null;
+            }
+
+            if ($start < 0 || $length < 0 || $start + $length > strlen($str)) {
+                \ErrorTable::add(
+                    "Semantico",
+                    "Indices invalidos en substr().",
+                    $ctx->getStart()->getLine(),
+                    $ctx->getStart()->getCharPositionInLine()
+                );
+
+                return null;
+            }
+
+            return substr($str, $start, $length);
+        }
+
+        // ========================
+        // typeOf()
+        // ========================
+        if (str_starts_with($text, "typeOf")) {
+
+            $exprs = $ctx->expression();
+            $value = $this->visit($exprs[0]);
+
+            if (is_int($value)) {
+                return "int32";
+            }
+
+            if (is_float($value)) {
+                return "float32";
+            }
+
+            if (is_bool($value)) {
+                return "bool";
+            }
+
+            if (is_string($value)) {
+
+                if ($this->isRune($value)) {
+                    return "rune";
+                }
+
+                return "string";
+            }
+
+            if (is_array($value)) {
+                return "array";
+            }
+
+            if ($value === null) {
+                return "nil";
+            }
+
+            return "unknown";
         }
 
         return null;
@@ -990,16 +1566,98 @@ class Interpreter extends GolampiBaseVisitor
     ========================
     */
 
+    public function executeBlock($statements, $environment)
+    {
+        $previous = $this->environment;
+
+        try {
+
+            $this->environment = $environment;
+
+            foreach ($statements as $stmt) {
+                $this->visit($stmt);
+            }
+
+        } finally {
+
+            $this->environment = $previous;
+        }
+    }
+
     private function isRune($value)
     {
         return is_string($value) && strlen($value) === 1;
     }
 
-    private function add($a, $b)
+    private function getArraySizes($arrayType)
+    {
+        $sizes = [];
+
+        while ($arrayType !== null) {
+
+            // tamaño de esta dimensión
+            $size = $this->visit($arrayType->expression());
+
+            if (!is_int($size)) {
+                \ErrorTable::add(
+                    "Semantico",
+                    "El tamaño del arreglo debe ser entero.",
+                    $arrayType->getStart()->getLine(),
+                    $arrayType->getStart()->getCharPositionInLine()
+                );
+
+                return null;
+            }
+
+            $sizes[] = $size;
+
+            // revisar el tipo interno
+            $typeCtx = $arrayType->type();
+
+            if ($typeCtx !== null) {
+
+                // buscar si el type contiene otro arrayType
+                $nextArray = $typeCtx->arrayType();
+
+                if ($nextArray !== null) {
+                    $arrayType = $nextArray;
+                } else {
+                    $arrayType = null;
+                }
+
+            } else {
+                $arrayType = null;
+            }
+        }
+
+        return $sizes;
+    }
+    
+    private function createMultiArray($sizes)
+    {
+        $size = array_shift($sizes);
+
+        if (empty($sizes)) {
+            return array_fill(0, $size, 0);
+        }
+
+        $array = [];
+
+        for ($i = 0; $i < $size; $i++) {
+            $array[] = $this->createMultiArray($sizes);
+        }
+
+        return $array;
+    }
+
+    private function add($a, $b, $line=0, $column=0)
     {
         if ($a === null || $b === null) return null;
 
-        if (is_bool($a) || is_bool($b)) return null;
+        if (is_bool($a) || is_bool($b)) {
+            \ErrorTable::add("Semantico", "Tipos incompatibles en operacion +.", $line, $column);
+            return null;
+        }
 
         if (is_string($a) && is_string($b)) {
             return $a . $b;
@@ -1016,15 +1674,20 @@ class Interpreter extends GolampiBaseVisitor
 
             return $a + $b;
         }
+        
+        \ErrorTable::add("Semantico", "Tipos incompatibles en operacion +.", $line, $column);
 
         return null;
     }
 
-    private function sub($a, $b)
+    private function sub($a, $b, $line=0, $column=0)
     {
         if ($a === null || $b === null) return null;
 
-        if (is_bool($a) || is_bool($b)) return null;
+        if (is_bool($a) || is_bool($b)) {
+            \ErrorTable::add("Semantico", "Tipos incompatibles en operacion -.", $line, $column);
+            return null;
+        }
 
         if ($this->isRune($a)) $a = ord($a);
         if ($this->isRune($b)) $b = ord($b);
@@ -1038,14 +1701,19 @@ class Interpreter extends GolampiBaseVisitor
             return $a - $b;
         }
 
+        \ErrorTable::add("Semantico", "Tipos incompatibles en operacion -.", $line, $column);
+
         return null;
     }
 
-    private function mul($a, $b)
+    private function mul($a, $b, $line=0, $column=0)
     {
         if ($a === null || $b === null) return null;
 
-        if (is_bool($a) || is_bool($b)) return null;
+        if (is_bool($a) || is_bool($b)) {
+            \ErrorTable::add("Semantico", "Tipos incompatibles en operacion *.", $line, $column);
+            return null;
+        }
 
         if (is_string($a) && is_int($b)) {
             return str_repeat($a, $b);
@@ -1067,19 +1735,34 @@ class Interpreter extends GolampiBaseVisitor
             return $a * $b;
         }
 
+        \ErrorTable::add("Semantico", "Tipos incompatibles en operacion *.", $line, $column);
+
         return null;
     }
 
-    private function div($a, $b)
+    private function div($a, $b, $line=0, $column=0)
     {
         if ($a === null || $b === null) return null;
 
-        if (is_bool($a) || is_bool($b)) return null;
+        if (is_bool($a) || is_bool($b)) {
+            \ErrorTable::add("Semantico", "Tipos incompatibles en operacion /.", $line, $column);
+            return null;
+        }
 
         if ($this->isRune($a)) $a = ord($a);
         if ($this->isRune($b)) $b = ord($b);
 
-        if ($b == 0) return null;
+        if ($b == 0) {
+
+            \ErrorTable::add(
+                "Semantico",
+                "Division por cero.",
+                $line,
+                $column
+            );
+
+            return null;
+        }
 
         if (is_numeric($a) && is_numeric($b)) {
 
@@ -1090,14 +1773,19 @@ class Interpreter extends GolampiBaseVisitor
             return intdiv($a, $b);
         }
 
+        \ErrorTable::add("Semantico", "Tipos incompatibles en operacion /.", $line, $column);
+
         return null;
     }
 
-    private function mod($a, $b)
+    private function mod($a, $b, $line=0, $column=0)
     {
         if ($a === null || $b === null) return null;
 
-        if (is_bool($a) || is_bool($b)) return null;
+        if (is_bool($a) || is_bool($b)) {
+            \ErrorTable::add("Semantico", "Tipos incompatibles en operacion %.", $line, $column);
+            return null;
+        }
 
         if ($this->isRune($a)) $a = ord($a);
         if ($this->isRune($b)) $b = ord($b);
@@ -1105,6 +1793,8 @@ class Interpreter extends GolampiBaseVisitor
         if (is_int($a) && is_int($b)) {
             return $a % $b;
         }
+
+        \ErrorTable::add("Semantico", "Tipos incompatibles en operacion %.", $line, $column);
 
         return null;
     }
@@ -1140,11 +1830,14 @@ class Interpreter extends GolampiBaseVisitor
         return !$result;
     }
 
-    private function greater($a, $b)
+    private function greater($a, $b, $line=0, $column=0)
     {
         if ($a === null || $b === null) return null;
 
-        if (is_bool($a) || is_bool($b)) return null;
+        if (is_bool($a) || is_bool($b)) {
+            \ErrorTable::add("Semantico", "Tipos incompatibles en operacion >.", $line, $column);
+            return null;
+        }
 
         if ($this->isRune($a)) $a = ord($a);
         if ($this->isRune($b)) $b = ord($b);
@@ -1157,14 +1850,19 @@ class Interpreter extends GolampiBaseVisitor
             return $a > $b;
         }
 
+        \ErrorTable::add("Semantico", "Tipos incompatibles en operacion >.", $line, $column);
+
         return null;
     }
 
-    private function greaterEqual($a, $b)
+    private function greaterEqual($a, $b, $line=0, $column=0)
     {
         if ($a === null || $b === null) return null;
 
-        if (is_bool($a) || is_bool($b)) return null;
+        if (is_bool($a) || is_bool($b)) {
+            \ErrorTable::add("Semantico", "Tipos incompatibles en operacion >=.", $line, $column);
+            return null;
+        }
 
         if ($this->isRune($a)) $a = ord($a);
         if ($this->isRune($b)) $b = ord($b);
@@ -1177,14 +1875,19 @@ class Interpreter extends GolampiBaseVisitor
             return $a >= $b;
         }
 
+        \ErrorTable::add("Semantico", "Tipos incompatibles en operacion >=.", $line, $column);
+
         return null;
     }
 
-    private function less($a, $b)
+    private function less($a, $b, $line=0, $column=0)
     {
         if ($a === null || $b === null) return null;
 
-        if (is_bool($a) || is_bool($b)) return null;
+        if (is_bool($a) || is_bool($b)) {
+            \ErrorTable::add("Semantico", "Tipos incompatibles en operacion <.", $line, $column);
+            return null;
+        }
 
         if ($this->isRune($a)) $a = ord($a);
         if ($this->isRune($b)) $b = ord($b);
@@ -1197,14 +1900,19 @@ class Interpreter extends GolampiBaseVisitor
             return $a < $b;
         }
 
+        \ErrorTable::add("Semantico", "Tipos incompatibles en operacion <.", $line, $column);
+
         return null;
     }
 
-    private function lessEqual($a, $b)
+    private function lessEqual($a, $b, $line=0, $column=0)
     {
         if ($a === null || $b === null) return null;
 
-        if (is_bool($a) || is_bool($b)) return null;
+        if (is_bool($a) || is_bool($b)) {
+            \ErrorTable::add("Semantico", "Tipos incompatibles en operacion <=.", $line, $column);
+            return null;
+        }
 
         if ($this->isRune($a)) $a = ord($a);
         if ($this->isRune($b)) $b = ord($b);
@@ -1217,6 +1925,44 @@ class Interpreter extends GolampiBaseVisitor
             return $a <= $b;
         }
 
+        \ErrorTable::add("Semantico", "Tipos incompatibles en operacion <=.", $line, $column);
+
         return null;
+    }
+
+    private function resolveType($value) {
+        if ($value instanceof \Visitor\UserFunction) return "funcion";
+        if (is_int($value))   return "entero";
+        if (is_float($value)) return "decimal";
+        if (is_bool($value))  return "booleano";
+        if (is_array($value)) return "arreglo";
+        if (is_string($value)) {
+            if ($this->isRune($value)) return "caracter";
+            return "cadena";
+        }
+        return "desconocido";
+    }
+
+    private function formatValue($value) {
+        if ($value === null)  return "—";
+        if (is_bool($value))  return $value ? "true" : "false";
+        if (is_array($value)) return json_encode($value);
+        if ($value instanceof \Visitor\UserFunction) return "—";
+        return (string)$value;
+    }
+
+    private function defaultValue($typeCtx) {
+        if ($typeCtx === null) return null;
+        $primitive = $typeCtx->primitiveType();
+        if ($primitive === null) return null;
+        $t = $primitive->getText();
+        switch ($t) {
+            case 'int32':   return 0;
+            case 'float32': return 0.0;
+            case 'bool':    return false;
+            case 'rune':    return "\0";
+            case 'string':  return "";
+            default:        return null;
+        }
     }
 }

@@ -232,6 +232,16 @@ interface GolampiListener extends ParseTreeListener {
 	 */
 	public function exitCaseClause(Context\CaseClauseContext $context): void;
 	/**
+	 * Enter a parse tree produced by {@see GolampiParser::caseExprList()}.
+	 * @param $context The parse tree.
+	 */
+	public function enterCaseExprList(Context\CaseExprListContext $context): void;
+	/**
+	 * Exit a parse tree produced by {@see GolampiParser::caseExprList()}.
+	 * @param $context The parse tree.
+	 */
+	public function exitCaseExprList(Context\CaseExprListContext $context): void;
+	/**
 	 * Enter a parse tree produced by {@see GolampiParser::defaultClause()}.
 	 * @param $context The parse tree.
 	 */
@@ -441,6 +451,26 @@ interface GolampiListener extends ParseTreeListener {
 	 * @param $context The parse tree.
 	 */
 	public function exitArrayLiteral(Context\ArrayLiteralContext $context): void;
+	/**
+	 * Enter a parse tree produced by {@see GolampiParser::arrayElements()}.
+	 * @param $context The parse tree.
+	 */
+	public function enterArrayElements(Context\ArrayElementsContext $context): void;
+	/**
+	 * Exit a parse tree produced by {@see GolampiParser::arrayElements()}.
+	 * @param $context The parse tree.
+	 */
+	public function exitArrayElements(Context\ArrayElementsContext $context): void;
+	/**
+	 * Enter a parse tree produced by {@see GolampiParser::arrayElement()}.
+	 * @param $context The parse tree.
+	 */
+	public function enterArrayElement(Context\ArrayElementContext $context): void;
+	/**
+	 * Exit a parse tree produced by {@see GolampiParser::arrayElement()}.
+	 * @param $context The parse tree.
+	 */
+	public function exitArrayElement(Context\ArrayElementContext $context): void;
 	/**
 	 * Enter a parse tree produced by {@see GolampiParser::builtinCall()}.
 	 * @param $context The parse tree.
