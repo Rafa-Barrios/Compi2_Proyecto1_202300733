@@ -210,6 +210,15 @@ interface GolampiVisitor extends ParseTreeVisitor
 	public function visitCaseClause(Context\CaseClauseContext $context);
 
 	/**
+	 * Visit a parse tree produced by {@see GolampiParser::caseExprList()}.
+	 *
+	 * @param Context\CaseExprListContext $context The parse tree.
+	 *
+	 * @return mixed The visitor result.
+	 */
+	public function visitCaseExprList(Context\CaseExprListContext $context);
+
+	/**
 	 * Visit a parse tree produced by {@see GolampiParser::defaultClause()}.
 	 *
 	 * @param Context\DefaultClauseContext $context The parse tree.
@@ -397,6 +406,24 @@ interface GolampiVisitor extends ParseTreeVisitor
 	 * @return mixed The visitor result.
 	 */
 	public function visitArrayLiteral(Context\ArrayLiteralContext $context);
+
+	/**
+	 * Visit a parse tree produced by {@see GolampiParser::arrayElements()}.
+	 *
+	 * @param Context\ArrayElementsContext $context The parse tree.
+	 *
+	 * @return mixed The visitor result.
+	 */
+	public function visitArrayElements(Context\ArrayElementsContext $context);
+
+	/**
+	 * Visit a parse tree produced by {@see GolampiParser::arrayElement()}.
+	 *
+	 * @param Context\ArrayElementContext $context The parse tree.
+	 *
+	 * @return mixed The visitor result.
+	 */
+	public function visitArrayElement(Context\ArrayElementContext $context);
 
 	/**
 	 * Visit a parse tree produced by {@see GolampiParser::builtinCall()}.

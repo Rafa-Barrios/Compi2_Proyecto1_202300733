@@ -16,7 +16,7 @@ declaration
     ;
 
 varDecl
-    : 'var' idList type ('=' exprList)?
+    : 'var' idList type ('=' (exprList | arrayLiteral))?
     ;
 
 constDecl
@@ -32,7 +32,7 @@ parameters
     ;
 
 parameter
-    : pointer? ID type
+    : ID pointer? type
     ;
 
 pointer
@@ -125,7 +125,11 @@ switchStmt
     ;
 
 caseClause
-    : 'case' exprList ':' statement*
+    : 'case' caseExprList ':' statement*
+    ;
+
+caseExprList
+    : expression ('|' expression)*
     ;
 
 defaultClause
@@ -226,7 +230,16 @@ primary
 ////////////////////
 
 arrayLiteral
-    : '[' expression ']' type '{' exprList? '}'
+    : '[' expression ']' type '{' arrayElements? '}'
+    ;
+
+arrayElements
+    : arrayElement (',' arrayElement)* ','?
+    ;
+
+arrayElement
+    : expression
+    | '{' exprList? '}'
     ;
 
 ////////////////////
